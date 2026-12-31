@@ -1,0 +1,125 @@
+<?php
+declare(strict_types=1);
+
+/* ============================================================
+ * Dameosai HRMS - Single Central Helper, RBAC & Bootstrap
+ * ============================================================ */
+if (!defined('DAMEOS_PORTAL')) {
+    define('DAMEOS_PORTAL', 'hrms');
+}
+if (!defined('DAMEOS_APP_ROOT')) {
+    define('DAMEOS_APP_ROOT', dirname(__DIR__, 2));
+}
+
+$liveRoot    = '/home/sites/31a/f/ff536b85a5';
+$centralRoot = is_file($liveRoot . '/.env') ? $liveRoot : dirname(__DIR__, 3);
+$centralCfg  = $centralRoot . DIRECTORY_SEPARATOR . 'components' . DIRECTORY_SEPARATOR . 'db' . DIRECTORY_SEPARATOR . 'config.php';
+
+if (is_file($centralCfg)) {
+    require_once $centralCfg;
+}
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_set_cookie_params([
+        'lifetime' => 0,
+        'path'     => '/',
+        'secure'   => function_exists('dameos_is_https') ? dameos_is_https() : false,
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+    @session_start();
+}
+
+$hrms_urls       = function_exists('dameos_config_get') ? (array) dameos_config_get('urls', []) : [];
+$global_settings = function_exists('dameos_load_site_settings') ? dameos_load_site_settings() : [];
+
+if (!function_exists('h')) {
+    function h(?string $v): string { return htmlspecialchars($v ?? '', ENT_QUOTES, 'UTF-8'); }
+}
+
+function hrms_log(string $file, string $level, string $event, string $message, array $context = []): void
+{
+    if (function_exists('dameos_write_log')) {
+        dameos_write_log('hrms-' . $file, $level, $event, $message, $context);
+    }
+}
+
+function hrms_portal_url(string $portal, string $path = ''): string
+{
+    global $hrms_urls;
+    $base  = rtrim((string) ($hrms_urls[$portal] ?? ''), '/');
+    $clean = ltrim($path, '/');
+    if ($base === '') {
+        return $clean === '' ? '/' : '/' . $clean;
+    }
+    return $clean === '' ? $base . '/' : $base . '/' . $clean;
+}
+
+function hrms_current_user(): ?array
+{
+    $uid = (string) ($_SESSION['auth_user_id'] ?? ($_SESSION['user_id'] ?? ''));
+    if ($uid === '') {
+        return null;
+    }
+    try {
+        $stmt = auth_db()->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
+        $stmt->execute([$uid]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return is_array($row) ? $row : null;
+    } catch (Throwable $e) {
+        hrms_log('auth', 'error', 'user_load_failed', 'Failed loading user.', ['error' => $e->getMessage()]);
+        return null;
+    }
+}
+
+function hrms_require_access(): array
+{
+    $user = hrms_current_user();
+    if ($user === null) {
+        header('Location: ' . hrms_portal_url('auth', 'login'), true, 302);
+        exit;
+    }
+    $role = (string) ($user['role'] ?? 'user');
+    $allowed = function_exists('dameos_rbac_can_access_portal')
+        ? dameos_rbac_can_access_portal($role, 'hrms')
+        : in_array(strtolower($role), ['admin', 'super-admin'], true);
+
+    if (!$allowed) {
+        hrms_log('rbac', 'warning', 'access_denied', 'Blocked unauthorized HRMS access.', ['user_id' => $user['id'] ?? '', 'role' => $role]);
+        http_response_code(403);
+        exit('403 Forbidden — You do not have permission to access HRMS.');
+    }
+    return $user;
+}
+
+function hrms_flash(string $type, string $message): void
+{
+    if (function_exists('dameos_flash_set')) {
+        dameos_flash_set($type, $message);
+        return;
+    }
+    $_SESSION['hrms_flash'] = ['type' => $type, 'message' => $message];
+}
+
+function hrms_render_flash(): string
+{
+    if (function_exists('dameos_render_flash_notice')) {
+        return dameos_render_flash_notice();
+    }
+    $f = $_SESSION['hrms_flash'] ?? null;
+    unset($_SESSION['hrms_flash']);
+    if (!is_array($f) || empty($f['message'])) {
+        return '';
+    }
+    return '<div class="portal-alert portal-alert-' . h((string) $f['type']) . '">' . h((string) $f['message']) . '</div>';
+}
+
+function hrms_count(string $table, string $where = ''): int
+{
+    try {
+        $sql = 'SELECT COUNT(*) FROM `' . preg_replace('/[^a-zA-Z0-9_]/', '', $table) . '`' . ($where !== '' ? ' WHERE ' . $where : '');
+        return (int) hrms_db()->query($sql)->fetchColumn();
+    } catch (Throwable $e) {
+        return 0;
+    }
+}
